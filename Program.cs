@@ -7,6 +7,11 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
+// Inyectar HybridCache (.NET 8 via Preview Package) para optimización del BFF
+#pragma warning disable EXTEXP0018
+builder.Services.AddHybridCache();
+#pragma warning restore EXTEXP0018
+
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowAngularApp", policy =>
@@ -24,7 +29,7 @@ builder.Services.AddHttpClient<IRickAndMortyService, RickAndMortyService>(client
 {
     client.BaseAddress = new Uri(builder.Configuration["RickAndMortyApi:BaseUrl"] 
                                  ?? throw new InvalidOperationException("API URL no configurada en appsettings.json"));
-});
+}).AddStandardResilienceHandler();
 
 var app = builder.Build();
 

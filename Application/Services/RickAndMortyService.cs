@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Caching.Hybrid;
 
 namespace RickAndMorty.Bff.Api.Application.Services;
 
@@ -32,96 +33,111 @@ public interface IRickAndMortyService
     Task<LocationDto?> GetLocationAsync(int id, CancellationToken cancellationToken);
 }
 
-public sealed class RickAndMortyService(HttpClient httpClient) : IRickAndMortyService
+public sealed class RickAndMortyService(HttpClient httpClient, HybridCache cache) : IRickAndMortyService
 {
     private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     public async Task<EpisodeResponse?> GetEpisodesAsync(int page, string? name, CancellationToken cancellationToken)
     {
-        var url = $"api/episode?page={page}";
-        if (!string.IsNullOrWhiteSpace(name)) url += $"&name={Uri.EscapeDataString(name)}";
-
-        var response = await httpClient.GetAsync(url, cancellationToken);
-        if (!response.IsSuccessStatusCode)
+        var cacheKey = $"episodes_p{page}_{name ?? "all"}";
+        
+        return await cache.GetOrCreateAsync(cacheKey, async ct => 
         {
-            if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return new EpisodeResponse(new Info(0, 0, null, null), Array.Empty<EpisodeDto>());
-            response.EnsureSuccessStatusCode();
-        }
+            var url = $"api/episode?page={page}";
+            if (!string.IsNullOrWhiteSpace(name)) url += $"&name={Uri.EscapeDataString(name)}";
 
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        var rawData = await JsonSerializer.DeserializeAsync<RawEpisodeResponse>(stream, _jsonOptions, cancellationToken);
-
-        if (rawData == null) return null;
-
-        var mappedResults = rawData.Results.Select(r => 
-        {
-            int season = 0, episodeNum = 0;
-            if (r.EpisodeCode.Length >= 6 && r.EpisodeCode.StartsWith("S", StringComparison.OrdinalIgnoreCase))
+            var response = await httpClient.GetAsync(url, ct);
+            if (!response.IsSuccessStatusCode)
             {
-                int.TryParse(r.EpisodeCode.Substring(1, 2), out season);
-                int.TryParse(r.EpisodeCode.Substring(4, 2), out episodeNum);
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound) 
+                    return new EpisodeResponse(new Info(0, 0, null, null), Array.Empty<EpisodeDto>());
+                response.EnsureSuccessStatusCode();
             }
-            return new EpisodeDto(r.Id, r.Name, r.AirDate, r.EpisodeCode, season, episodeNum, r.Characters?.Length ?? 0);
-        });
 
-        return new EpisodeResponse(rawData.Info, mappedResults);
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            var rawData = await JsonSerializer.DeserializeAsync<RawEpisodeResponse>(stream, _jsonOptions, ct);
+
+            if (rawData == null) return null;
+
+            var mappedResults = rawData.Results.Select(r => 
+            {
+                int season = 0, episodeNum = 0;
+                if (r.EpisodeCode.Length >= 6 && r.EpisodeCode.StartsWith("S", StringComparison.OrdinalIgnoreCase))
+                {
+                    int.TryParse(r.EpisodeCode.Substring(1, 2), out season);
+                    int.TryParse(r.EpisodeCode.Substring(4, 2), out episodeNum);
+                }
+                return new EpisodeDto(r.Id, r.Name, r.AirDate, r.EpisodeCode, season, episodeNum, r.Characters?.Length ?? 0);
+            }).ToList();
+
+            return new EpisodeResponse(rawData.Info, mappedResults);
+        }, cancellationToken: cancellationToken);
     }
 
     public async Task<EpisodeDetailsDto?> GetEpisodeDetailsAsync(int id, CancellationToken cancellationToken)
     {
-        // 1. Obtener Episodio
-        var epResponse = await httpClient.GetAsync($"api/episode/{id}", cancellationToken);
-        if (!epResponse.IsSuccessStatusCode) return null;
-        await using var epStream = await epResponse.Content.ReadAsStreamAsync(cancellationToken);
-        var rawEp = await JsonSerializer.DeserializeAsync<RawEpisode>(epStream, _jsonOptions, cancellationToken);
-        if (rawEp == null || rawEp.Characters == null || rawEp.Characters.Length == 0) return null;
+        var cacheKey = $"episode_details_{id}";
 
-        // 2. Extraer IDs de los personajes y pedir todos en batch (Data Aggregation)
-        var characterIds = rawEp.Characters
-            .Select(url => url.Split('/').LastOrDefault())
-            .Where(idStr => !string.IsNullOrEmpty(idStr))
-            .ToList();
-
-        var charsUrl = $"api/character/{string.Join(",", characterIds)}";
-        var charsResponse = await httpClient.GetAsync(charsUrl, cancellationToken);
-        charsResponse.EnsureSuccessStatusCode();
-        await using var charsStream = await charsResponse.Content.ReadAsStreamAsync(cancellationToken);
-
-        // La API devuelve un objeto si es 1 ID, o un array si son múltiples. Manejamos el array.
-        var rawChars = new List<RawCharacter>();
-        if (characterIds.Count == 1)
+        return await cache.GetOrCreateAsync(cacheKey, async ct => 
         {
-            var singleChar = await JsonSerializer.DeserializeAsync<RawCharacter>(charsStream, _jsonOptions, cancellationToken);
-            if (singleChar != null) rawChars.Add(singleChar);
-        }
-        else
-        {
-            var charArray = await JsonSerializer.DeserializeAsync<RawCharacter[]>(charsStream, _jsonOptions, cancellationToken);
-            if (charArray != null) rawChars.AddRange(charArray);
-        }
+            // 1. Obtener Episodio
+            var epResponse = await httpClient.GetAsync($"api/episode/{id}", ct);
+            if (!epResponse.IsSuccessStatusCode) return null;
+            await using var epStream = await epResponse.Content.ReadAsStreamAsync(ct);
+            var rawEp = await JsonSerializer.DeserializeAsync<RawEpisode>(epStream, _jsonOptions, ct);
+            if (rawEp == null || rawEp.Characters == null || rawEp.Characters.Length == 0) return null;
 
-        // 3. Mapeo Unificado
-        var characters = rawChars.Select(c => 
-        {
-            int? locId = null;
-            if (!string.IsNullOrEmpty(c.Location?.Url))
+            // 2. Extraer IDs de los personajes y pedir todos en batch (Data Aggregation)
+            var characterIds = rawEp.Characters
+                .Select(url => url.Split('/').LastOrDefault())
+                .Where(idStr => !string.IsNullOrEmpty(idStr))
+                .ToList();
+
+            var charsUrl = $"api/character/{string.Join(",", characterIds)}";
+            var charsResponse = await httpClient.GetAsync(charsUrl, ct);
+            charsResponse.EnsureSuccessStatusCode();
+            await using var charsStream = await charsResponse.Content.ReadAsStreamAsync(ct);
+
+            var rawChars = new List<RawCharacter>();
+            if (characterIds.Count == 1)
             {
-                var locIdStr = c.Location.Url.Split('/').LastOrDefault();
-                if (int.TryParse(locIdStr, out var parsed)) locId = parsed;
+                var singleChar = await JsonSerializer.DeserializeAsync<RawCharacter>(charsStream, _jsonOptions, ct);
+                if (singleChar != null) rawChars.Add(singleChar);
             }
-            return new CharacterDto(c.Id, c.Name, c.Image, locId, c.Location?.Name ?? "Unknown");
-        });
+            else
+            {
+                var charArray = await JsonSerializer.DeserializeAsync<RawCharacter[]>(charsStream, _jsonOptions, ct);
+                if (charArray != null) rawChars.AddRange(charArray);
+            }
 
-        return new EpisodeDetailsDto(rawEp.Id, rawEp.Name, rawEp.AirDate, rawEp.EpisodeCode, characters);
+            // 3. Mapeo Unificado
+            var characters = rawChars.Select(c => 
+            {
+                int? locId = null;
+                if (!string.IsNullOrEmpty(c.Location?.Url))
+                {
+                    var locIdStr = c.Location.Url.Split('/').LastOrDefault();
+                    if (int.TryParse(locIdStr, out var parsed)) locId = parsed;
+                }
+                return new CharacterDto(c.Id, c.Name, c.Image, locId, c.Location?.Name ?? "Unknown");
+            }).ToList();
+
+            return new EpisodeDetailsDto(rawEp.Id, rawEp.Name, rawEp.AirDate, rawEp.EpisodeCode, characters);
+        }, cancellationToken: cancellationToken);
     }
 
     public async Task<LocationDto?> GetLocationAsync(int id, CancellationToken cancellationToken)
     {
-        var response = await httpClient.GetAsync($"api/location/{id}", cancellationToken);
-        if (!response.IsSuccessStatusCode) return null;
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        var rawLoc = await JsonSerializer.DeserializeAsync<RawLocation>(stream, _jsonOptions, cancellationToken);
-        if (rawLoc == null) return null;
-        return new LocationDto(rawLoc.Id, rawLoc.Name, rawLoc.Type, rawLoc.Dimension);
+        var cacheKey = $"location_{id}";
+
+        return await cache.GetOrCreateAsync(cacheKey, async ct => 
+        {
+            var response = await httpClient.GetAsync($"api/location/{id}", ct);
+            if (!response.IsSuccessStatusCode) return null;
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            var rawLoc = await JsonSerializer.DeserializeAsync<RawLocation>(stream, _jsonOptions, ct);
+            if (rawLoc == null) return null;
+            return new LocationDto(rawLoc.Id, rawLoc.Name, rawLoc.Type, rawLoc.Dimension);
+        }, cancellationToken: cancellationToken);
     }
 }
